@@ -8,14 +8,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-concurrency:
-  group: gh-pages-linalg
-  cancel-in-progress: true
+  contents: read
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/linalg-branch'
+    concurrency:
+      group: gh-pages
+      cancel-in-progress: false
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
 
     steps:
