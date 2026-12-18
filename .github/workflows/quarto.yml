@@ -1,12 +1,7 @@
 name: Render and Publish Quarto
 
 permissions:
-  contents: write
-
-concurrency:
-  # Pull requests only build; they must not cancel a publish from main.
-  group: ${{ github.event_name == 'pull_request' && format('build-{0}', github.ref) || 'gh-pages' }}
-  cancel-in-progress: true
+  contents: read
 
 on:
   pull_request:
@@ -18,10 +13,17 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    concurrency:
+      group: quarto-${{ github.ref }}
+      cancel-in-progress: true
+    outputs:
+      site: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
       - name: Check out course repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Quarto
         uses: quarto-dev/quarto-actions/setup@v2
@@ -47,10 +49,83 @@ jobs:
       - name: Render Quarto project
         run: quarto render
 
-      - name: Publish to GitHub Pages
-        if: github.ref == 'refs/heads/main'
-        uses: quarto-dev/quarto-actions/publish@v2
+      - name: Save the rendered site for publication
+        id: upload
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          target: gh-pages
+          name: course-site-${{ github.run_id }}-${{ github.run_attempt }}
+          path: _site
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build.outputs.site != ''
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The linalg preview shares this branch and publication lock.
+    concurrency:
+      group: gh-pages
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pages: write
+    env:
+      SITE_COMMIT: Publish ${{ github.sha }} (run ${{ github.run_id }}, attempt ${{ github.run_attempt }})
+    steps:
+      - name: Download the rendered site
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.site }}
+          merge-multiple: true
+          path: _site
+      - name: Read the current preview under the publication lock
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          persist-credentials: false
+          path: current
+          sparse-checkout: linalg
+      - name: Preserve the preview and check that main is still current
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -f _site/index.html
+          test ! -e _site/linalg
+          if test -d current/linalg; then cp -a current/linalg _site/; fi
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" != "$GITHUB_SHA" ]]; then
+            echo "::error::The course has changed since this build."
+            exit 1
+          fi
+      - name: Publish to GitHub Pages
+        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./_site
+          publish_branch: gh-pages
+          full_commit_message: ${{ env.SITE_COMMIT }}
+          allow_empty_commit: true
+      - name: Request and verify the Pages build for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          read -r expected message < <(gh api "$repo/commits/gh-pages" --jq '[.sha, .commit.message] | @tsv')
+          if [[ "$message" != "$SITE_COMMIT" ]]; then
+            echo "::error::The Pages branch does not contain this publication."
+            exit 1
+          fi
+          gh api --method POST "$repo/pages/builds" --silent
+          for attempt in {1..60}; do
+            read -r commit status < <(gh api "$repo/pages/builds/latest" --jq '[.commit, .status] | @tsv')
+            if [[ "$commit" == "$expected" ]]; then
+              if [[ "$status" == built ]]; then
+                echo "Pages built $expected"
+                exit 0
+              fi
+              if [[ "$status" == errored ]]; then break; fi
+            fi
+            sleep 10
+          done
+          echo "::error::Pages did not build $expected successfully."
+          exit 1
